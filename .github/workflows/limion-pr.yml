@@ -1,0 +1,239 @@
+name: Limion PR Flow
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: limion-pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  limion-flow:
+    name: Capture & publish PR flow to Limion
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if PR touches UI or workflow paths
+        id: scope
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          CHANGED=$(git diff --name-only "$BASE" HEAD)
+          CODE=$(printf '%s\n' "$CHANGED" \
+            | grep -vE '^(docs/|\.claude/|\.vscode/)|(^|/)[^/]*\.md$|^LICENSE' \
+            || true)
+          if [ -z "$CODE" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Limion capture — docs-only diff." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify required Limion secrets
+        if: steps.scope.outputs.run == 'true'
+        env:
+          LIMION_API_KEY: ${{ secrets.LIMION_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CI_DATABASE_URL: ${{ secrets.CI_DATABASE_URL }}
+        run: |
+          missing=""
+          [ -n "$LIMION_API_KEY" ] || missing="$missing LIMION_API_KEY"
+          [ -n "$OPENROUTER_API_KEY" ] || missing="$missing OPENROUTER_API_KEY"
+          [ -n "$CI_DATABASE_URL" ] || missing="$missing CI_DATABASE_URL"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required Actions secrets:$missing"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.scope.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install repo dependencies
+        if: steps.scope.outputs.run == 'true'
+        run: npm ci
+
+      - name: Install Limion CLI, Playwright Chromium, and OpenCode
+        if: steps.scope.outputs.run == 'true'
+        env:
+          LIMION_API_KEY: ${{ secrets.LIMION_API_KEY }}
+        run: |
+          npm install -g @liminal-machines/cli@^1.11.0 playwright@^1.61.1 --ignore-scripts
+          npm install -g opencode-ai
+          echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
+          npx playwright install chromium
+          limion install --key "$LIMION_API_KEY" --backend https://api.limion.dev --client claude
+          limion sync --client claude
+          mkdir -p .claude/skills .claude/limion-ci/artifacts
+          cp -R ~/.claude/skills/limion-push .claude/skills/limion-push
+
+      - name: Boot Loom dev server and capture CI storageState
+        if: steps.scope.outputs.run == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.CI_DATABASE_URL }}
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.CI_BLOB_READ_WRITE_TOKEN }}
+          NEXTAUTH_SECRET: ci-limion-secret
+          NEXTAUTH_URL: http://localhost:3000
+          GITHUB_ID: ci-dummy
+          GITHUB_SECRET: ci-dummy
+        run: |
+          nohup npm run dev > /tmp/loom-dev.log 2>&1 &
+          DEV_PID=$!
+          echo "LOOM_DEV_PID=$DEV_PID" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 60); do
+            if curl -fsS "http://localhost:3000/api/auth/test-login?as=testa" -o /dev/null 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          NODE_PATH="$(npm root -g)" node -e '
+            const fs = require("node:fs");
+            const { request } = require("playwright");
+            (async () => {
+              fs.mkdirSync(".claude/limion-ci", { recursive: true });
+              const statePath = ".claude/limion-ci/storage-state.json";
+              const ctx = await request.newContext();
+              const resp = await ctx.get("http://localhost:3000/api/auth/test-login?as=testa");
+              if (!resp.ok()) {
+                console.error("test-login failed:", resp.status(), await resp.text());
+                process.exit(1);
+              }
+              await ctx.storageState({ path: statePath });
+              await ctx.dispose();
+              const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+              parsed.origins = [
+                {
+                  origin: "http://localhost:3000",
+                  localStorage: [{ name: "loom_has_seen_walkthrough", value: "true" }],
+                },
+              ];
+              fs.writeFileSync(statePath, JSON.stringify(parsed, null, 2));
+            })();
+          '
+
+      - name: Run OpenCode with limion-push to capture PR flow map
+        if: steps.scope.outputs.run == 'true'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL || 'openrouter/deepseek/deepseek-v4.1-flash-1017' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.run_number }}
+          PR_TITLE: ${{ github.event.pull_request.title || 'Manual workflow run' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || 'HEAD~1' }}
+          PR_URL: ${{ github.event.pull_request.html_url || '' }}
+        run: |
+          mkdir -p ~/.config/opencode .claude/limion-ci/artifacts
+          cat > ~/.config/opencode/opencode.json <<EOF
+          {
+            "\$schema": "https://opencode.ai/config.json",
+            "model": "${OPENCODE_MODEL}",
+            "small_model": "${OPENCODE_MODEL}",
+            "permission": "allow"
+          }
+          EOF
+
+          SOURCE_FINGERPRINT=$(printf 'github-pr:%s#%s' "$GITHUB_REPOSITORY" "$PR_NUMBER" | sha256sum | awk '{print $1}')
+          DIFF_FILES=$(git diff --name-only "$BASE_SHA" HEAD | head -n 40)
+          DIFF_PATCH=$(git diff "$BASE_SHA" HEAD -- src/ | head -c 12000)
+
+          opencode run -m "${OPENCODE_MODEL}" "You are running unattended inside GitHub Actions for PR #${PR_NUMBER} on ${GITHUB_REPOSITORY}.
+          Follow the installed limion-push skill (.claude/skills/limion-push/SKILL.md) in [auto] mode, and read .claude/skills/limion-push/references/web-flow-capture.md section 3 before authoring the storyboard, with these exact CI inputs:
+          - Target app URL (already running): http://localhost:3000
+          - Pre-authenticated Playwright storageState file: .claude/limion-ci/storage-state.json (ALWAYS pass --storage-state .claude/limion-ci/storage-state.json to both 'limion capture probe' and 'limion capture')
+          - Project hint: oj6Xr3an8t-cnQzlVVmIg
+          - Source fingerprint (use verbatim): ${SOURCE_FINGERPRINT}
+          - PR title: ${PR_TITLE}
+          - PR URL: ${PR_URL}
+          - Changed files:
+          ${DIFF_FILES}
+          - Diff excerpt:
+          ${DIFF_PATCH}
+
+          Execute these exact steps using bash (do NOT modify any repository source files):
+          1. Call: limion tool resolve_push_context '{\"project_hint\":\"oj6Xr3an8t-cnQzlVVmIg\",\"source_fingerprint\":\"${SOURCE_FINGERPRINT}\",\"include_closed\":true}'
+             Read destination.team_id, destination.project_id, and identity.prototype_id (if non-null).
+          2. Generate a push_run_id (e.g. pr-${PR_NUMBER}-${GITHUB_RUN_ID}) and call:
+             limion tool begin_evidence_push with project_id, source_fingerprint, push_run_id, and mode='auto'.
+          3. Probe the running app on the relevant routes (start with http://localhost:3000 and any route touched by the diff such as /workflows or /sandbox) using:
+             limion capture probe --url <url> --storage-state .claude/limion-ci/storage-state.json --json
+          4. Read .claude/skills/limion-push/references/web-flow-capture.md section 3 and write .claude/limion-ci/storyboard.json (schema 'limion.capture.storyboard/v1', target {'url': 'http://localhost:3000'}, viewport {'w': 1440, 'h': 900}, 3 to 5 read-only beats ending with {'action': 'end', 'kind': 'end'}) using exact selectors from the probe output.
+          5. Capture and upload the flow map:
+             limion capture --team <team_id> --storyboard .claude/limion-ci/storyboard.json --url http://localhost:3000 --storage-state .claude/limion-ci/storage-state.json --out .claude/limion-ci/artifacts --upload --json > .claude/limion-ci/capture-out.json
+          6. Call: limion tool finalize_evidence_push with:
+             - team_id, project_id, push_run_id, source_fingerprint, mode='auto'
+             - prototype_id (if identity was non-null from resolve_push_context)
+             - name: concise <= 40 char headline starting with 'PR #${PR_NUMBER}: '
+             - why: 1 crisp sentence explaining what this PR changes for users
+             - flows: [the 'flow' object from .claude/limion-ci/capture-out.json verbatim, keeping overview_path if present]
+             - screenshot_paths: the 'screenshots' array from .claude/limion-ci/capture-out.json verbatim
+             - capture_summary: 'Captured automatically on GitHub Actions from PR #${PR_NUMBER} (${PR_URL})'
+          7. Write .claude/limion-ci/receipt.json with JSON: {\"url\": <finalize url>, \"version\": <finalize version>, \"name\": <name>, \"why\": <why>, \"screens\": <screen count>}.
+          "
+
+      - name: Post sticky PR comment with Limion flow link
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const receiptPath = '.claude/limion-ci/receipt.json';
+            if (!fs.existsSync(receiptPath)) {
+              core.info('No Limion receipt found; skipping PR comment.');
+              return;
+            }
+            const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+            const marker = '<!-- limion-pr-flow -->';
+            const body = [
+              marker,
+              `### Limion Flow Map — **${receipt.name}** (v${receipt.version})`,
+              '',
+              receipt.why ? `${receipt.why}` : '',
+              '',
+              `- **Screens captured:** ${receipt.screens}`,
+              `- **Review in Limion:** [Open Flow Map & Comment](${receipt.url})`,
+            ].filter(Boolean).join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Stop dev server
+        if: always() && env.LOOM_DEV_PID != ''
+        run: kill "$LOOM_DEV_PID" 2>/dev/null || true

@@ -57,7 +57,9 @@ export default function WorkflowsBoard({ showAll = true }: { showAll?: boolean }
       <div className="card" style={{ marginTop: "16px" }}>
         <div className="mapbar">
           <span className="label">{flow.title}</span>
-          <span style={{ color: "var(--ink-soft)", fontSize: "13px" }}>{flow.blurb}</span>
+          <span style={{ color: "var(--ink-soft)", fontSize: "13px" }}>
+            {flow.blurb} ({flow.nodes.length} steps)
+          </span>
         </div>
 
         <FlowDiagram flow={flow} />
